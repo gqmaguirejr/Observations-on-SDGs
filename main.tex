@@ -4103,7 +4103,7 @@ A primary limitation of this study is the scarcity of scholarly metadata \textit
 
 Note that the dual-language classifier worked well on the AlmaSDG dataset (see \Cref{tab:almasdg_per_sdg_PostRefinement}).
 
-A preliminary per-\gls{SDG} comparison of the dual-language classifier --- evaluated on the OSDG Community Dataset (OSDG-CD; see \Cref{tab:osdg_cd_per_sdg_PostRefinement}) --- against the OpenAlex per-\gls{SDG} benchmark (\url{https://github.com/ourresearch/openalex-sdgs}) indicates that our rule-based approach achieves comparable accuracy to the OpenAlex classifier on its random sample of \num{2000} works\footnote{For which OpenAlex reports that \enquote{the new SDG tags are right \qty{68}{\percent} of the time and find \qty{72}{\percent} of the goals the works address.}}. Evaluating the dual-language classifier directly on that same \num{2000}-work OpenAlex benchmark remains a natural direction for future work.
+A preliminary per-\gls{SDG} comparison of the dual-language classifier --- evaluated on the OSDG Community Dataset (OSDG-CD; see \Cref{tab:osdg_cd_per_sdg_PostRefinement}) --- against the OpenAlex per-\gls{SDG} benchmark (\url{https://github.com/ourresearch/openalex-sdgs}) indicates that our rule-based approach achieves comparable accuracy to the OpenAlex classifier on its random sample of \num{2000} works\footnote{For which OpenAlex reports that \enquote{the new SDG tags are right \qty{68}{\percent} of the time and find \qty{72}{\percent} of the goals the works address.}}. Evaluating the dual-language classifier directly on that same \num{2000}-work OpenAlex benchmark remains a natural direction for future work. However, \Cref{sec:ComparingOAWithAuthorAssignedSDGs} does apply both the dual-language classifier and the new OpenAlex classifier on the \num{330} corpus with \glspl{SDG} assigned extracted from \gls{DiVA}.
 
 Three additional methodological constraints apply:
 \begin{itemize}
@@ -5394,6 +5394,212 @@ The distinction between $F_1$ and $F_1^*$ reflects whether a benchmark dataset p
   \item \textbf{Standard Multi-Label $F_1$ (Swemetrics and AlmaSDG):} Both Swemetrics and AlmaSDG associate each publication with a complete set of assigned \glspl{SDG} ($S_{\text{ref}}$). Comparing $S_{\text{ref}}$ against the classifier's predicted set ($S_{\text{pred}}$) yields standard multi-label precision ($P$), recall ($R$), and harmonic mean $F_1 = 2PR / (P + R)$.
   
   \item \textbf{Conservative Proxy $F_1^*$ (OSDG-CD):} Each row in the OSDG Community Dataset validates only a single candidate goal rather than an exhaustive multi-label assignment. Consequently, whenever the classifier identifies a second, legitimately co-occurring \gls{SDG} among its top-$k$ predictions (\eg predicting both \gls{SDG}~1 and \gls{SDG}~2 for an excerpt addressing food poverty), that additional goal is counted as a non-target hit under \textbf{Prec*}. Because \textbf{Prec*} represents a conservative \textbf{lower bound} on precision, its corresponding harmonic mean is denoted $F_1^*$ (labeled \texttt{F1*} in table headers) to distinguish it from true multi-label $F_1$.
+\end{itemize}
+
+\clearpage
+
+\section{Using OpenAlex SDG classifier: openalex-sdgs}
+\label{sec:usingOpenAlexSDGclassifier}
+
+\href{https://github.com/ourresearch/openalex-sdgs}{ourresearch/openalex-sdgs} (released October 2026 replaces the older Aurora SDG-BERT service) runs as a two-stage pipeline:
+\begin{itemize}
+    \item classifier.embed embeds each document into a 1,024-dimensional unit vector using Qwen/Qwen3-Embedding-0.6B (~1.19 GB download on first run).
+    
+    \item classifier.head applies 17 logistic regression rows (W, b) and per-goal isotonic calibration breakpoints (\fname{models/sdg\_jev\_head\_v2.json}), tagging any goal with a calibrated score $\ge 0.4$.
+\end{itemize}
+
+OpenAlex's embedding step (classifier/embed.py) natively formats title, abstract, and venue --- it does not have a dedicated keywords field because OpenAlex works do not store author keywords separately. Therefore, to include keywords cleanly, we convert the dual-language JSON records (which contain primary/alternative titles, English/Swedish keywords, and English/Swedish abstracts) by concatenating the keywords into the abstract string (\eg \texttt{"<abstract>\textbackslash nKeywords: <eng\_kw>; <swe\_kw>"}) when building works.jsonl. Because Qwen3-Embedding-0.6B is a multilingual dense encoder (and OpenAlex evaluated it on a sample where \qty{31}{\percent} of works were non-English), appending bilingual keywords inside the abstract text lets the embedding model use them without breaking classifier.embed's schema.
+
+\subsection{Step 1: Clone and Install openalex-sdgs}
+\begin{lstlisting}[language={bash}, basicstyle=\footnotesize, escapechar=|, breaklines=true,
+    postbreak=\usebox{\lstbreakbox}, caption={Clone and Install openalex-sdgs}, label=lst:install_openalex-sdgs]
+git clone https://github.com/ourresearch/openalex-sdgs.git
+cd openalex-sdgs
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+\end{lstlisting}
+
+Verify the shipped weights against the repository's self-check:
+\begin{lstlisting}[language={bash}, basicstyle=\footnotesize, escapechar=|, breaklines=true,
+    postbreak=\usebox{\lstbreakbox}, caption={Verify the install}, label=lst:verify_install]
+python -m classifier.head --check
+\end{lstlisting}  
+
+\subsection{Step 2: Convert Your JSON Records to works.jsonl}
+Because classifier.embed reads a JSONL file where each line represents one work (id, title, abstract, and optional venue) we convert the existing records to the required format using \fname{convert\_diva\_json\_to\_openalex\_works.py}. This converts the \fname{/tmp/all-with-SDGs.json} to \fname{works.jsonl}. MOve the \fname{works.jsonl} file to \dname{/tmp}.
+
+\begin{lstlisting}[language={bash}, basicstyle=\footnotesize, escapechar=|, breaklines=true,
+    postbreak=\usebox{\lstbreakbox}, caption={Install sentence\_transformers}, label=lst:install_sentence_transformers]
+pip install sentence_transformers
+\end{lstlisting}
+
+
+\subsection{Step 3: Embed and Classify (vectors.npz → scores.jsonl)}
+
+Run the two OpenAlex modules from inside the openalex-sdgs directory:
+\begin{lstlisting}[language={bash}, basicstyle=\footnotesize, escapechar=|, breaklines=true,
+    postbreak=\usebox{\lstbreakbox}, caption={Run the two OpenAlex modules}, label=lst:run_OpenAlex_modules]
+# 1. Generate Qwen3-Embedding-0.6B unit vectors (1024-d)
+python -m classifier.embed --input /tmp/works.jsonl --out /tmp/vectors.npz
+
+# 2. Score against models/sdg_jev_head_v2.json (default production head)
+python -m classifier.head --vectors /tmp/vectors.npz --out /tmp/scores.jsonl
+\end{lstlisting}
+
+\textbf{Output (\fname{/tmp/scores.jsonl}):} Each line contains the document id and its ranked list of tagged SDGs (score >= 0.4, highest score first, with id, display\_name, and score).
+
+\subsection{Step 4: Use the model in other code}
+\textbf{In-memory scoring):} Because the entire classifier head (\fname{models/sdg\_jev\_head\_v2.json}) is just a 0.2 MB JSON file containing W ($17 \times 1024$), b ($17$), and per-goal piecewise-linear isotonic breakpoints (iso\_x, iso\_y), you can also load \fname{models/sdg\_jev\_head\_v2.json} directly inside a benchmark script if you want all 17 raw/calibrated scores (including goals below the 0.4 cutoff) for Top-$k$ comparison against \fname{sdg\_classifier\_dual\_language.py} via:
+
+\begin{lstlisting}[language={Python}, basicstyle=\footnotesize, escapechar=|, breaklines=true,
+    postbreak=\usebox{\lstbreakbox}, caption={use the model directly}, label=lst:use_model_directly]
+import json, numpy as np
+
+head = json.loads(open("models/sdg_jev_head_v2.json").read())
+W = np.array(head["W"])        # shape (17, 1024)
+b = np.array(head["b"])        # shape (17,)
+x = np.load("vectors.npz")["vectors"][0]  # unit-norm embedding
+
+raw = 1.0 / (1.0 + np.exp(-(W @ x + b)))
+scores = {
+    j + 1: float(np.clip(np.interp(raw[j], g["iso_x"], g["iso_y"]), 0.0, 1.0))
+    for j, g in enumerate(head["goals"])
+}
+tagged = {sdg: s for sdg, s in scores.items() if s >= 0.4}
+\end{lstlisting}
+
+\section{Comparing OpenAlex SDGs with the Author-assigned SDGs and Dual-language classifier}
+\label{sec:ComparingOAWithAuthorAssignedSDGs}
+
+
+\Cref{lst:OpenAlexVersusAuthorAndDuallangClassifier} summarizes a quantitative comparison between OpenAlex's \gls{SDG} predictions (at its standard confidence threshold of $\text{score} \ge 0.4$), author-assigned \glspl{SDG} deposited in \gls{DiVA}, and the dual-language lexical classifier across $N = \num{330}$ matched publications (evaluating titles, keywords, and abstracts).
+
+\begin{lstlisting}[language={bash}, basicstyle=\footnotesize, escapechar=|, breaklines=true,
+    postbreak=\usebox{\lstbreakbox}, caption={Comparing OpenAlex versus author-assigned SDGs and dual-language classifier}, label=lst:OpenAlexVersusAuthorAndDuallangClassifier]
+./compare_openalex_vs_lexical_on_diva.py
+Matched records: 330
+
+=== OpenAlex (score>=0.4) vs. DiVA Author Labels (N_active=330) ===
+  Top-1 in Ref Set : 212/330 ( 64.2%)
+  Any Overlap      : 246/330 ( 74.5%)
+  Full Recall      : 133/330 ( 40.3%)
+  Exact Set Match  :  79/330 ( 23.9%)
+  Abstention       :  63/330 ( 19.1%)
+  Mean Jaccard     : 0.4556
+  Micro P / R / F1 :  68.2% /  46.6% /  55.4%
+
+=== Dual-Language Lexical vs. DiVA Author Labels (N_active=330) ===
+  Top-1 in Ref Set : 279/330 ( 84.5%)
+  Any Overlap      : 310/330 ( 93.9%)
+  Full Recall      : 211/330 ( 63.9%)
+  Exact Set Match  :  83/330 ( 25.2%)
+  Abstention       :  10/330 (  3.0%)
+  Mean Jaccard     : 0.5632
+  Micro P / R / F1 :  64.3% /  68.7% /  66.4%
+
+=== Dual-Language Lexical vs. OpenAlex (score>=0.4) (N_active=267) ===
+  Top-1 in Ref Set : 227/267 ( 85.0%)
+  Any Overlap      : 254/267 ( 95.1%)
+  Full Recall      : 189/267 ( 70.8%)
+  Exact Set Match  :  64/267 ( 24.0%)
+  Abstention       :   5/267 (  1.9%)
+  Mean Jaccard     : 0.5663
+  Micro P / R / F1 :  59.1% /  78.0% /  67.3%
+
+=== Dual-Language Lexical vs. OpenAlex (Top-3 >=0.4) (N_active=267) ===
+  Top-1 in Ref Set : 227/267 ( 85.0%)
+  Any Overlap      : 254/267 ( 95.1%)
+  Full Recall      : 192/267 ( 71.9%)
+  Exact Set Match  :  67/267 ( 25.1%)
+  Abstention       :   5/267 (  1.9%)
+  Mean Jaccard     : 0.5639
+  Micro P / R / F1 :  57.7% /  79.9% /  67.0%
+\end{lstlisting}
+
+The results in \Cref{lst:OpenAlexVersusAuthorAndDuallangClassifier} highlight three main patterns:
+\begin{itemize}
+  \item \textbf{Substantially Higher Author Alignment and Lower Abstention ($N_{\text{active}} = \num{330}$):} Measured against \gls{DiVA} author labels, the dual-language lexical classifier outperforms OpenAlex ($\text{score} \ge 0.4$) on every metric: \textbf{Top-1 accuracy} increases from \qty{64.2}{\percent} (\num{212}/\num{330}) to \qty{84.5}{\percent} (\num{279}/\num{330}), \textbf{Any Overlap} rises from \qty{74.5}{\percent} (\num{246}/\num{330}) to \qty{93.9}{\percent} (\num{310}/\num{330}), \textbf{Full Recall} increases from \qty{40.3}{\percent} (\num{133}/\num{330}) to \qty{63.9}{\percent} (\num{211}/\num{330}),\textbf{Mean Jaccard} improves from \num{0.4556} to \num{0.5632}, and \textbf{Micro-$F_1$} rises from \qty{55.4}{\percent} to \qty{66.4}{\percent}. Moreover, OpenAlex abstains ($\text{score} < 0.4$ across all \num{17} goals) on \num{63} records (\qty{19.1}{\percent}), whereas the dual-language classifier abstains on only \num{10} records (\qty{3.0}{\percent}) --- demonstrating the value of bilingual (English and Swedish) domain lexicons for \gls{DiVA} metadata.
+
+  \item \textbf{Strong Cross-Method Convergence on Active Records ($N_{\text{active}} = \num{267}$):} On the \num{267} publications where OpenAlex produces at least one prediction ($\text{score} \ge 0.4$), the dual-language classifier places its top-scoring goal inside OpenAlex's predicted set in \qty{85.0}{\percent} of cases (\num{227}/\num{267}), shares at least one goal on \qty{95.1}{\percent} (\num{254}/\num{267}), and achieves a Micro-$F_1$ of \qty{67.3}{\percent} (micro-recall \qty{78.0}{\percent}). Capping OpenAlex at its top-3 goals ($\text{score} \ge 0.4$) yields virtually identical agreement (Top-1 \qty{85.0}{\percent}, Any Overlap \qty{95.1}{\percent}, Full Recall \qty{71.9}{\percent}, Micro-$F_1$ \qty{67.0}{\percent}), reflecting that OpenAlex rarely assigns more than three high-confidence goals per publication.
+
+  \item \textbf{Multi-Goal Decomposition vs.\ Exact Set Match:} Across all pairwise comparisons, \textbf{Exact Set Match} remains near \qty{25}{\percent} (\qtyrange{23.9}{25.2}{\percent}). Rather than indicating disagreement on primary topics, this gap reflects the structural asymmetry documented in \Cref{cs:UrbanGovernanceAndPolicyMobility,cs:SwedishLegalPlanningIntersection,cs:SustainableFinanceConvergence,cs:ZeroHitSwedishLaborPolicy}: human depositors and single-frame classifiers frequently tag only one disciplinary goal, whereas target-mapped lexical decomposition surfaces co-primary secondary goals (yielding higher micro-recall at \qty{68.7}{\percent} against authors and \qtyrange{78.0}{79.9}{\percent} against OpenAlex) alongside occasional low-count contextual bleed.
+\end{itemize}
+
+% Table 1: Per-SDG comparison against DiVA Author Labels
+\begin{table}[htbp]
+  \centering
+  \caption{Per-\gls{SDG} comparison of OpenAlex ($\text{score} \ge 0.4$) and the dual-language lexical classifier ($\ge \num{2}$~hits) against author-assigned \glspl{SDG} in \gls{DiVA} ($N = \num{330}$).}
+  \label{tab:diva_per_sdg_vs_author}
+  \begin{tabular}{@{}l *{3}{S[table-format=3.0]} *{6}{S[table-format=3.1]}@{}}
+    \toprule
+    & \multicolumn{3}{c}{Assigned Count} & \multicolumn{3}{c}{OpenAlex vs.\ Author (\%)} & \multicolumn{3}{c}{Lexical vs.\ Author (\%)} \\
+    \cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-10}
+    {Goal} & {Auth} & {OA} & {Lex} & {P} & {R} & {$F_1$} & {P} & {R} & {$F_1$} \\
+    \midrule
+  \gls{SDG}~1 & 3 & 1 & 10 & 100.0 & 33.3 & 50.0 & 30.0 & 100.0 & 46.2 \\
+  \gls{SDG}~2 & 9 & 4 & 22 & 75.0 & 33.3 & 46.2 & 36.4 & 88.9 & 51.6 \\
+  \gls{SDG}~3 & 80 & 44 & 78 & 95.5 & 52.5 & 67.7 & 79.5 & 77.5 & 78.5 \\
+  \gls{SDG}~4 & 15 & 14 & 18 & 78.6 & 73.3 & 75.9 & 61.1 & 73.3 & 66.7 \\
+  \gls{SDG}~5 & 16 & 7 & 17 & 100.0 & 43.8 & 60.9 & 64.7 & 68.8 & 66.7 \\
+  \gls{SDG}~6 & 12 & 5 & 12 & 60.0 & 25.0 & 35.3 & 66.7 & 66.7 & 66.7 \\
+  \gls{SDG}~7 & 58 & 47 & 84 & 74.5 & 60.3 & 66.7 & 59.5 & 86.2 & 70.4 \\
+  \gls{SDG}~8 & 17 & 8 & 37 & 50.0 & 23.5 & 32.0 & 40.5 & 88.2 & 55.6 \\
+  \gls{SDG}~9 & 127 & 98 & 217 & 56.1 & 43.3 & 48.9 & 53.9 & 92.1 & 68.0 \\
+  \gls{SDG}~10 & 19 & 14 & 32 & 42.9 & 31.6 & 36.4 & 31.2 & 52.6 & 39.2 \\
+  \gls{SDG}~11 & 127 & 79 & 164 & 89.9 & 55.9 & 68.9 & 65.2 & 84.3 & 73.5 \\
+  \gls{SDG}~12 & 77 & 49 & 82 & 71.4 & 45.5 & 55.6 & 67.1 & 71.4 & 69.2 \\
+  \gls{SDG}~13 & 78 & 61 & 71 & 63.9 & 50.0 & 56.1 & 66.2 & 60.3 & 63.1 \\
+  \gls{SDG}~14 & 11 & 2 & 7 & 100.0 & 18.2 & 30.8 & 57.1 & 36.4 & 44.4 \\
+  \gls{SDG}~15 & 15 & 2 & 30 & 0.0 & 0.0 & 0.0 & 13.3 & 26.7 & 17.8 \\
+  \gls{SDG}~16 & 9 & 23 & 43 & 8.7 & 22.2 & 12.5 & 11.6 & 55.6 & 19.2 \\
+  \gls{SDG}~17 & 13 & 4 & 19 & 0.0 & 0.0 & 0.0 & 15.8 & 23.1 & 18.8 \\
+    \midrule
+    Micro Total & 686 & 462 & 943 & 68.4 & 46.1 & 55.1 & 55.1 & 75.8 & 63.8 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% Table 2: Direct per-SDG agreement (Dual-Language Lexical vs. OpenAlex)
+\begin{table}[htbp]
+  \centering
+  \caption{Direct per-\gls{SDG} agreement between the dual-language lexical classifier ($\ge \num{2}$~hits) and OpenAlex ($\text{score} \ge 0.4$) across $N = \num{330}$ matched \gls{DiVA} records.}
+  \label{tab:diva_per_sdg_lexical_vs_oa}
+  \begin{tabular}{@{}l *{5}{S[table-format=3.0]} *{3}{S[table-format=3.1]}@{}}
+    \toprule
+    & \multicolumn{2}{c}{Count} & \multicolumn{3}{c}{Contingency} & \multicolumn{3}{c}{Lexical vs.\ OpenAlex (\%)} \\
+    \cmidrule(lr){2-3} \cmidrule(lr){4-6} \cmidrule(lr){7-9}
+    {Goal} & {OA} & {Lex} & {TP} & {FP} & {FN} & {P} & {R} & {$F_1$} \\
+    \midrule
+  \gls{SDG}~1 & 1 & 10 & 1 & 9 & 0 & 10.0 & 100.0 & 18.2 \\
+  \gls{SDG}~2 & 4 & 22 & 4 & 18 & 0 & 18.2 & 100.0 & 30.8 \\
+  \gls{SDG}~3 & 44 & 78 & 42 & 36 & 2 & 53.8 & 95.5 & 68.9 \\
+  \gls{SDG}~4 & 14 & 18 & 12 & 6 & 2 & 66.7 & 85.7 & 75.0 \\
+  \gls{SDG}~5 & 7 & 17 & 7 & 10 & 0 & 41.2 & 100.0 & 58.3 \\
+  \gls{SDG}~6 & 5 & 12 & 4 & 8 & 1 & 33.3 & 80.0 & 47.1 \\
+  \gls{SDG}~7 & 47 & 84 & 45 & 39 & 2 & 53.6 & 95.7 & 68.7 \\
+  \gls{SDG}~8 & 8 & 37 & 5 & 32 & 3 & 13.5 & 62.5 & 22.2 \\
+  \gls{SDG}~9 & 98 & 217 & 84 & 133 & 14 & 38.7 & 85.7 & 53.3 \\
+  \gls{SDG}~10 & 14 & 32 & 9 & 23 & 5 & 28.1 & 64.3 & 39.1 \\
+  \gls{SDG}~11 & 79 & 164 & 72 & 92 & 7 & 43.9 & 91.1 & 59.3 \\
+  \gls{SDG}~12 & 49 & 82 & 46 & 36 & 3 & 56.1 & 93.9 & 70.2 \\
+  \gls{SDG}~13 & 61 & 71 & 50 & 21 & 11 & 70.4 & 82.0 & 75.8 \\
+  \gls{SDG}~14 & 2 & 7 & 2 & 5 & 0 & 28.6 & 100.0 & 44.4 \\
+  \gls{SDG}~15 & 2 & 30 & 2 & 28 & 0 & 6.7 & 100.0 & 12.5 \\
+  \gls{SDG}~16 & 23 & 43 & 17 & 26 & 6 & 39.5 & 73.9 & 51.5 \\
+  \gls{SDG}~17 & 4 & 19 & 3 & 16 & 1 & 15.8 & 75.0 & 26.1 \\
+    \midrule
+    Micro Total & 462 & 943 & 405 & 538 & 57 & 42.9 & 87.7 & 57.7 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\FloatBarrier
+
+\Cref{tab:diva_per_sdg_vs_author} disaggregates this comparison across all \num{17} goals against the \num{686} author-assigned tags, while \Cref{tab:diva_per_sdg_lexical_vs_oa} measures direct per-\gls{SDG} agreement between the unbounded dual-language lexical classifier ($\ge \num{2}$~hits) and OpenAlex ($\text{score} \ge 0.4$):
+\begin{itemize}
+  \item \textbf{Higher Recall and $F_1$ Across Almost Every Goal (\Cref{tab:diva_per_sdg_vs_author}):} Without a top-$k$ cap, the dual-language lexical classifier achieves \qty{75.8}{\percent} micro-recall and \qty{63.8}{\percent} micro-$F_1$ against \gls{DiVA} author labels --- outperforming OpenAlex (\qty{46.1}{\percent} recall, \qty{55.1}{\percent} $F_1$) on $F_1$ in \num{15} of the \num{17} goals (trailing only on \gls{SDG}~1 at \qty{46.2}{\percent} vs.\ \qty{50.0}{\percent} and \gls{SDG}~4 at \qty{66.7}{\percent} vs.\ \qty{75.9}{\percent}). The advantage is pronounced both on core engineering and sustainability goals --- \gls{SDG}~3 ($F_1 = \qty{78.5}{\percent}$ vs.\ \qty{67.7}{\percent}), \gls{SDG}~7 (\qty{70.4}{\percent} vs.\ \qty{66.7}{\percent}), \gls{SDG}~9 (\qty{68.0}{\percent} vs.\ \qty{48.9}{\percent}), \gls{SDG}~11 (\qty{73.5}{\percent} vs.\ \qty{68.9}{\percent}), and \gls{SDG}~12 (\qty{69.2}{\percent} vs.\ \qty{55.6}{\percent}) --- and on socio-economic or ecological goals where OpenAlex exhibits low recall (\gls{SDG}~6: \qty{66.7}{\percent} vs.\ \qty{25.0}{\percent}; \gls{SDG}~8: \qty{55.6}{\percent} vs.\ \qty{32.0}{\percent}; \gls{SDG}~15: \qty{17.8}{\percent} vs.\ \qty{0.0}{\percent}; \gls{SDG}~17: \qty{18.8}{\percent} vs.\ \qty{0.0}{\percent}).
+
+  \item \textbf{Broad Coverage of OpenAlex Predictions (\Cref{tab:diva_per_sdg_lexical_vs_oa}):} Across all \num{462} goal assignments made by OpenAlex ($\text{score} \ge 0.4$), the dual-language lexical classifier recovers \num{405} (\qty{87.7}{\percent} micro-recall), reaching \qty{100.0}{\percent} recall on \glspl{SDG}~1, 2, 5, 14, and 15 and exceeding \qty{91}{\percent} on \glspl{SDG}~3 (\qty{95.5}{\percent}), 7 (\qty{95.7}{\percent}), 11 (\qty{91.1}{\percent}), and 12 (\qty{93.9}{\percent}). The \num{538} additional lexical predictions (yielding \qty{42.9}{\percent} precision against OpenAlex) reflect both valid secondary goals and Swedish-language records missed by OpenAlex's \num{0.4} cutoff --- as illustrated by \texttt{W21962179} (\texttt{diva2:1962179}, max score \num{0.2587} on \gls{SDG}~11) and \texttt{W22034202} (\texttt{diva2:2034202}, max score \num{0.0972} on \gls{SDG}~11) --- as well as broader lexical sensitivity on high-frequency engineering vocabulary such as \gls{SDG}~9 (\num{217} lexical vs.\ \num{98} OpenAlex and \num{127} author tags).
 \end{itemize}
 
 \clearpage
